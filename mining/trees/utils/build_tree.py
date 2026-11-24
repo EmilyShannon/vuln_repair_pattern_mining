@@ -14,6 +14,7 @@ import json
 import uuid
 import os
 import re
+import time
 import pandas as pd
 import numpy as np
 import ollama
@@ -54,6 +55,8 @@ class TreeNode:
     # Metadata
     features: Dict[str, Any] = field(default_factory=dict)
     provenance: Dict[str, Any] = field(default_factory=dict)
+    cve_id: Optional[str] = None
+    vulnerable_code: Optional[str] = None
 
 
 @dataclass
@@ -286,6 +289,22 @@ def make_json_safe(value: Any) -> Any:
     return value
 
 
+def has_cwe_id(value: Any, target_cwe_id: str) -> bool:
+    if isinstance(value, (list, tuple, set)):
+        cwe_ids = value
+    elif value is None or pd.isna(value):
+        return False
+    else:
+        cwe_ids = str(value).split(",")
+
+    target = target_cwe_id.strip().casefold()
+    return any(
+        str(cwe_id).strip().casefold() == target
+        for cwe_id in cwe_ids
+        if not pd.isna(cwe_id)
+    )
+
+
 def prepare_patches_from_summary_files(input_df):
     records = []
     for idx, row in input_df.iterrows():
@@ -300,17 +319,30 @@ def prepare_patches_from_summary_files(input_df):
         prompt_text = row.get("input_prompt", row.get("prompt", ""))
         patch = {
             "patch_id": row.get("original_index", idx),
+            "cve_id": row.get("cve_id"),
             "cwe_id": row.get("cwe_id", row.get("cwe", "")),
             "summary": vul_summary or raw_summary,
             "vul_summary": vul_summary,
             "strategy_summary": strategy_summary,
             "patch": extract_patch_from_prompt(prompt_text),
+            "vulnerable_code": row.get(
+                "vulnerable_code", row.get("vul_func", row.get("func", ""))
+            ),
         }
         records.append(patch)
 
     return pd.DataFrame(
         records,
-        columns=["patch_id", "cwe_id", "summary", "vul_summary", "strategy_summary", "patch"],
+        columns=[
+            "patch_id",
+            "cve_id",
+            "cwe_id",
+            "summary",
+            "vul_summary",
+            "strategy_summary",
+            "patch",
+            "vulnerable_code",
+        ],
     )
 
 # =========================
@@ -337,6 +369,18 @@ def build_leaf_nodes(patches: DataFrame) -> List[TreeNode]:
         summary = patch.get("summary", f"Patch {patch_id}")
         label = f"Patch {patch_id}"
         raw_patch = patch.get("patch", f"Patch {patch_id}")
+        cve_id = patch.get("cve_id")
+        vulnerable_code = patch.get(
+            "vulnerable_code", patch.get("vul_func", "")
+        )
+        if pd.isna(cve_id):
+            cve_id = None
+        else:
+            cve_id = str(cve_id)
+        if pd.isna(vulnerable_code):
+            vulnerable_code = None
+        else:
+            vulnerable_code = str(vulnerable_code)
         
         node = TreeNode(
             node_id=f"leaf_{patch_id}",
@@ -349,6 +393,8 @@ def build_leaf_nodes(patches: DataFrame) -> List[TreeNode]:
             guidance=None,
             features=features,
             provenance={"source": "leaf", "patch_id": patch_id},
+            cve_id=cve_id,
+            vulnerable_code=vulnerable_code,
         )
         nodes.append(node)
     
@@ -445,8 +491,20 @@ All IDs from 0 to {len(nodes) - 1} must be covered exactly once.
             raise ValueError("No groups returned")
         
         covered = set()
-        for g in groups_data:
-            start, end = g["start"], g["end"]
+        for group_index, group_data in enumerate(groups_data):
+            if not isinstance(group_data, dict):
+                raise ValueError(
+                    f"Group {group_index} must be a JSON object; "
+                    f"received {type(group_data).__name__}"
+                )
+            missing_fields = {"start", "end"} - group_data.keys()
+            if missing_fields:
+                raise ValueError(
+                    f"Group {group_index} is missing required field(s) "
+                    f"{sorted(missing_fields)}; received keys: "
+                    f"{sorted(group_data.keys())}"
+                )
+            start, end = group_data["start"], group_data["end"]
             for i in range(start, end + 1):
                 if i in covered or i < 0 or i >= len(nodes):
                     raise ValueError(f"Invalid coverage at ID {i}")
@@ -456,10 +514,10 @@ All IDs from 0 to {len(nodes) - 1} must be covered exactly once.
             raise ValueError("Incomplete coverage")
         
         result = []
-        for g in groups_data:
-            group_nodes = nodes[g["start"]:g["end"] + 1]
+        for group_data in groups_data:
+            group_nodes = nodes[group_data["start"]:group_data["end"] + 1]
             for n in group_nodes:
-                n.features["group_label"] = g.get("strategy", "")
+                n.features["group_label"] = group_data.get("strategy", "")
             result.append(group_nodes)
         
         return result
@@ -1021,6 +1079,8 @@ def node_to_dict(node: TreeNode) -> Dict:
         "label": node.label,
         "summary": node.summary,
         "guidance": node.guidance,
+        "cve_id": node.cve_id,
+        "vulnerable_code": node.vulnerable_code,
         "features": make_json_safe(node.features),
         "provenance": make_json_safe(node.provenance),
     }
@@ -1090,6 +1150,10 @@ def main():
     print(f"Loading: {args.input}")
 
     data = pd.read_json(args.input, lines=True)
+    cwe_column = "cwe_id" if "cwe_id" in data.columns else "cwe"
+    if cwe_column not in data.columns:
+        raise ValueError("Input JSONL must contain a 'cwe_id' or 'cwe' column")
+    data = data[data[cwe_column].map(lambda value: has_cwe_id(value, args.cwe_id))]
 
     patches = prepare_patches_from_summary_files(data)
 
@@ -1102,7 +1166,7 @@ def main():
     )
     
     # Create output directory
-    output_dir = os.path.join(args.output_dir, args.tree_type, args.cwe_id)
+    output_dir = os.path.join(args.output_dir, args.tree_type, args.provider, args.model, f"{args.cwe_id}_{time.strftime('%Y%m%d_%H%M%S')}")
     os.makedirs(output_dir, exist_ok=True)
     
     # Save tree
