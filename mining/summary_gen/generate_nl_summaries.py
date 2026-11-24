@@ -2,6 +2,7 @@ import json
 import re
 import os
 import argparse
+from pathlib import Path
 import pandas as pd
 import traceback
 from time import time
@@ -11,7 +12,7 @@ from ollama import Client
 from ollama._types import ResponseError as OllamaResponseError
 from dotenv import load_dotenv
 
-argparse = argparse.ArgumentParser(description="Generate natural language summaries of vulnerability-fixing commits using OpenAI's GPT-5.1")
+argparse = argparse.ArgumentParser(description="Generate natural language summaries of vulnerability-fixing commits")
 argparse.add_argument(
     "--input",
     required=True,
@@ -20,7 +21,7 @@ argparse.add_argument(
 argparse.add_argument(
     "--num-variants",
     type=int,
-    default=3,
+    default=1,
     help="Number of summary variants to generate for each commit"
 )
 
@@ -88,6 +89,11 @@ argparse.add_argument(
     help="Path to a JSONL file containing previously generated summaries to resume from. The script will skip any commits that already have summaries in this file."
 )
 
+argparse.add_argument(
+    "--vulnerable_code_column",
+    default="func_before",
+    help="Name of the column in the CSV that contains the vulnerable code"
+)
 args = argparse.parse_args()
 load_dotenv()
 print("OLLAMA_API_KEY exists:", os.environ.get("OLLAMA_API_KEY") is not None)
@@ -96,7 +102,9 @@ provider = args.provider_name.lower()
 
 if provider == "ollama":
     model_name = args.model_name if args.model_name else "qwen3-coder:30b-cloud"
-    client = Client(host="http://localhost:11434")
+    client = Client(host="http://localhost:11434",
+        headers={'Authorization': 'Bearer ' + os.environ['OLLAMA_API_KEY']}
+    )
 
 elif provider == "openai":
     model_name = args.model_name if args.model_name else "gpt-5.1"
@@ -144,6 +152,7 @@ def generate_summaries_openai(patch: str, cwe_id: str, commit_message: str, empt
     responses = []
     logs = []
     for i in range(k):
+        time.sleep(1)  # Sleep between requests to avoid rate limits
         response = client.responses.create(
             model=model_name,
             input=[
@@ -254,15 +263,22 @@ if args.target_language:
 # Sanitize model name for use in filename (replace invalid Windows filename characters)
 safe_model_name = model_name.replace(":", "_").replace("/", "_").replace("\\", "_")
 
-output_dir = f"../summaries/{provider}/{safe_model_name}/{prompt_mode}"
+output_dir = (
+    Path(__file__).resolve().parents[2]
+    / "mining"
+    / "summaries"
+    / dataset_name
+    / provider
+    / safe_model_name
+)
 
 # Ensure the output directory exists (create any missing parent directories).
-os.makedirs(output_dir, exist_ok=True)
+output_dir.mkdir(parents=True, exist_ok=True)
 
 if args.resume_from:
     output_file = args.resume_from
 else:
-    output_file = f"{output_dir}/nl_summaries_{int(time())}.jsonl"
+    output_file = output_dir / f"nl_summaries_{int(time())}.jsonl"
 
 start_time = time()
 empty_counter = 0
@@ -283,8 +299,8 @@ with open(output_file, "a+") as f:
         patch = row[args.patch_column]
         cwe_id = row[args.cwe_column]
         cve_id = row[args.cve_column]
+        vulnerable_code = row[args.vulnerable_code_column]
         commit_message = row[args.commit_message_column]
-        # multi = row[args.multi_file_column]
         
         try:
             if provider == "ollama":
@@ -292,13 +308,11 @@ with open(output_file, "a+") as f:
             elif provider == "openai":
                 responses, logs, empty_counter = generate_summaries_openai(patch, cwe_id, commit_message, empty_counter, k=args.num_variants)
 
-            # print(f"Responses: {responses}")
             for i in range(len(responses)):
-                # print("here")
                 record = {
                     "cve_id": cve_id,
                     "cwe_id": cwe_id,
-                    # "multi_file": multi,
+                    "vulnerable_code": vulnerable_code,
                     "variant_id": logs[i]["variant_id"],
                     "input_tokens": logs[i]["input_tokens"],
                     "output_tokens": logs[i]["output_tokens"],
@@ -328,6 +342,7 @@ with open(output_file, "a+") as f:
             remaining_examples = max_iters - processed_count
             estimated_remaining_time = remaining_examples * avg_time_per_example
             print(f"Elapsed time: {elapsed_time:.2f} seconds, average of {avg_time_per_example:.2f} seconds per processed example, estimated remaining time: {estimated_remaining_time/60:.2f} minutes")
+
 end_time = time()
 elapsed_time = end_time - start_time
 print(f"\n{'='*60}")
