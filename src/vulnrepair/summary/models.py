@@ -8,7 +8,7 @@ class SummaryGenerationRequest:
     patch: str
     cwe_id: str
     commit_message: str
-    num_variants: int = 3
+    num_variants: int = 1
     prompt_mode: str = "orig"
 
 

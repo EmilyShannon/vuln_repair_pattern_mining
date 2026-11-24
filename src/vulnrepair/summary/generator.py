@@ -120,8 +120,10 @@ class SummaryGenerator:
             input_tokens = getattr(usage, "input_tokens", None)
             output_tokens = getattr(usage, "output_tokens", None)
         else:
-            response = self.client.generate(model=self.model, prompt=prompt)
-            summary = self._ollama_text(response).strip()
+            # response = self.client.generate(model=self.model, prompt=prompt)
+            response = self.client.chat(model=self.model, messages=[{"role": "user", "content": prompt}])
+            # summary = self._ollama_text(response).strip()
+            summary = response.message.content.strip()
             input_tokens = self._ollama_token_count(response, "prompt_eval_count")
             output_tokens = self._ollama_token_count(response, "eval_count")
 
