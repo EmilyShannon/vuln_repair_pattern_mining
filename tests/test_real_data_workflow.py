@@ -9,14 +9,19 @@ import pytest
 
 from vulnrepair.data import PrimeVulLoader
 from vulnrepair.evaluation import Evaluator
-from vulnrepair.guidance import GuidanceGenerationRequest
-from vulnrepair.guidance.generation import GuidanceGenerator
+from vulnrepair.guidance import (
+    GuidanceGenerationRequest,
+    GuidanceGenerator,
+    TreeConfig,
+)
 from vulnrepair.repair import LLMClient, RepairRequest, Repairer
+from vulnrepair.retrieval import GuidanceRetriever, RetrievalQuery
 
 
 ROOT = Path(__file__).resolve().parents[1]
 RAW_DATA = ROOT / "data" / "raw" / "primevul_train.jsonl"
 SUMMARIES = ROOT / "mining" / "summaries"
+CACHES = ROOT / "retrieval" / "caches"
 ARTIFACTS = ROOT / "tests" / "artifacts" / "real_data_workflow"
 TARGET_CWE = "CWE-310"
 MAX_RAW_RECORDS_TO_SCAN = 1_000
@@ -68,6 +73,134 @@ def _read_real_summaries(vulnerable_code):
 
 def _write_json(path: Path, value) -> None:
     path.write_text(json.dumps(value, indent=2, default=str) + "\n", encoding="utf-8")
+
+
+def _retrieval_tree(node_id):
+    return {
+        "nodes": {
+            "leaf": {
+                "node_id": node_id,
+                "depth": 0,
+                "guidance": "Check the vulnerable operation's preconditions.",
+                "children": [],
+            },
+            "root": {
+                "node_id": "root",
+                "depth": 1,
+                "guidance": "Validate inputs before using them.",
+                "children": [node_id],
+            },
+        }
+    }
+
+
+def test_guidance_retrieval_uses_existing_real_cache_without_llm_call():
+    cache_path = CACHES / "retrieval_cache_CWE-416"
+    if not cache_path.is_file():
+        pytest.skip("The local CWE-416 retrieval cache is not available")
+
+    cache = pd.read_csv(cache_path)
+    cached_record = cache.iloc[0]
+    query = RetrievalQuery(
+        vulnerable_code=cached_record["vuln_code"],
+        cwe_id="CWE-416",
+        description="Use after free",
+        tree=_retrieval_tree(cached_record["most_similar_summary_id"]),
+        cache_path=str(cache_path),
+    )
+
+    class UnexpectedResponses:
+        def create(self, **kwargs):
+            raise AssertionError("A cache hit must not invoke the LLM")
+
+    class UnexpectedClient:
+        responses = UnexpectedResponses()
+
+    result = GuidanceRetriever(
+        UnexpectedClient(), "openai", "test-placeholder"
+    ).retrieve(query)
+
+    assert result.vulnerability_summary == cached_record["vuln_code_summary"]
+    assert result.matched_summary == cached_record["most_similar_summary"]
+    assert result.matched_node_id == str(cached_record["most_similar_summary_id"])
+    assert result.explanation == cached_record["explanation"]
+    assert result.guidance == (
+        "Depth 0: Check the vulnerable operation's preconditions.\n"
+        "Depth 1: Validate inputs before using them.\n"
+    )
+
+
+def test_guidance_retrieval_generates_and_caches_on_miss(tmp_path):
+    source_cache = CACHES / "retrieval_cache_CWE-416"
+    if not source_cache.is_file():
+        pytest.skip("The local CWE-416 retrieval cache is not available")
+
+    cached_record = pd.read_csv(source_cache).iloc[0]
+    code = cached_record["vuln_code"]
+    cache_path = tmp_path / "retrieval-cache.csv"
+    tree = _retrieval_tree("leaf-generated")
+
+    class FakeResponse:
+        def __init__(self, output_text):
+            self.output_text = output_text
+
+    class FakeResponses:
+        def __init__(self):
+            self.calls = []
+            self.outputs = [
+                "A use-after-free can occur while processing the object.",
+                (
+                    "MOST_SIMILAR_SUMMARY: A use-after-free during object processing.\n"
+                    "MOST_SIMILAR_NODE_ID: leaf-generated\n"
+                    "EXPLANATION: The failure involves using an object after release."
+                ),
+            ]
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            return FakeResponse(self.outputs.pop(0))
+
+    class FakeClient:
+        def __init__(self):
+            self.responses = FakeResponses()
+
+    client = FakeClient()
+    retriever = GuidanceRetriever(client, "openai", "test-placeholder")
+    query = RetrievalQuery(
+        vulnerable_code=code,
+        cwe_id="CWE-416",
+        description="Use after free",
+        tree=tree,
+        cache_path=str(cache_path),
+    )
+
+    result = retriever.retrieve(query)
+
+    assert len(client.responses.calls) == 2
+    assert result.vulnerability_summary.startswith("A use-after-free")
+    assert result.matched_summary == "A use-after-free during object processing."
+    assert result.matched_node_id == "leaf-generated"
+    assert result.explanation == "The failure involves using an object after release."
+    assert result.guidance == (
+        "Depth 0: Check the vulnerable operation's preconditions.\n"
+        "Depth 1: Validate inputs before using them.\n"
+    )
+    saved_cache = pd.read_csv(cache_path)
+    assert len(saved_cache) == 1
+    assert saved_cache.iloc[0]["vuln_code"] == code
+    assert saved_cache.iloc[0]["most_similar_summary_id"] == "leaf-generated"
+
+    class UnexpectedResponses:
+        def create(self, **kwargs):
+            raise AssertionError("The newly written cache entry should be reused")
+
+    class UnexpectedClient:
+        responses = UnexpectedResponses()
+
+    cached_result = GuidanceRetriever(
+        UnexpectedClient(), "openai", "test-placeholder"
+    ).retrieve(query)
+    assert cached_result == result
 
 
 def test_real_data_public_api_workflow(monkeypatch):
@@ -127,7 +260,7 @@ def test_real_data_public_api_workflow(monkeypatch):
     generated = GuidanceGenerator().generate(
         GuidanceGenerationRequest(
             patches=summary_patches,
-            config=tree_builder.TreeConfig(
+            config=TreeConfig(
                 min_group_size=2,
                 max_group_size=2,
                 force_merge_threshold=2,
@@ -206,4 +339,3 @@ def test_real_data_public_api_workflow(monkeypatch):
     _write_json(ARTIFACTS / "repair_result.json", asdict(repair_result))
     evaluation_input.to_csv(ARTIFACTS / "evaluation_input.csv", index=False)
     _write_json(ARTIFACTS / "evaluation_result.json", evaluation.overall)
-
