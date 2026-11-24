@@ -43,3 +43,5 @@ tests/artifacts
 **/lib
 build 
 **/*.egg-info/**
+logs/retrieval/retrieval_calls.jsonl
+logs/retrieval/prompt_templates.json

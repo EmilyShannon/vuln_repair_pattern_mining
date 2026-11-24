@@ -102,6 +102,42 @@ root, nodes, depth = GuidanceGenerator().generate(
 The guidance-tree builder retains its existing tree-building behavior and
 `(root, nodes, depth)` return format.
 
+Tree leaves preserve their source `cve_id` and `vulnerable_code` when those
+fields are available in the input. To check whether public-API retrieval
+returns the corresponding CVE node, or includes it in the retrieved path, run:
+
+```bash
+python scripts/test_leaf_retrieval.py \
+  --trees-dir path/to/tree-root \
+  --provider openai \
+  --model gpt-5
+```
+
+The script recursively checks every `tree.json` under the supplied directory,
+prints per-CWE and cumulative accuracy, and writes a detailed
+`retrieval_report.json` there by default (`--report` changes the report path).
+Misses (the expected CVE was not retrieved) and errors (for example, a failed
+request or malformed tree) are reported separately; both count against
+accuracy and cause a nonzero exit status. By default, each tree uses an
+isolated temporary cache. `--cache-path` can be supplied for persistent,
+per-tree caches.
+
+To run the same check for every CVE-bearing node across all `tree.json` files
+under `scripts/artifacts/primevul_train`, use:
+
+```bash
+python scripts/check_tree_directory_retrieval.py \
+  --provider openai \
+  --model gpt-5
+```
+
+The directory script reads each node's `vulnerable_code`, creates a
+`RetrievalQuery`, and checks whether any node returned by retrieval contains
+that node's original CVE ID. It exits nonzero if any check fails or no
+CVE-bearing nodes are found. Pass `--tree-dir` to select another directory;
+`--cache-dir` enables persistent caches isolated per tree. Without it, each
+tree gets a fresh temporary cache.
+
 ## Command line
 
 The `vulnrepair-data`, `vulnrepair-guidance`, and `vulnrepair-repair` commands
@@ -110,5 +146,26 @@ calculates the existing metrics from a results file and can write the overall
 summary with `--output SUMMARY.json`. The original script/module entry points
 remain supported. Experiment data and generated artifacts are intentionally
 not included in the Python package.
+
+To run summary generation followed by per-CWE guidance-tree generation on the
+cleaned PrimeVul training CSV, configure the selected provider's credentials
+(`OPENAI_API_KEY` for OpenAI, or the existing Ollama connection settings) and
+run:
+
+```bash
+python scripts/generate_summaries_and_trees.py \
+  --provider openai \
+  --model gpt-5.1 \
+  --tree-provider openai \
+  --tree-model gpt-5
+```
+
+By default this processes all usable rows and CWE IDs in
+`data/extracted/primevul_train_cleaned_final.csv`, generates one summary per
+row, and writes summary JSONL files and tree/guidance artifacts under
+`artifacts/primevul_train`. The input is streamed in chunks; `--max-examples`
+and repeatable `--cwe CWE-...` options are available for bounded runs. Summary
+and tree generation both make provider API calls, so a full run can take
+substantial time and incur provider charges. Use `--help` to see all options.
 
 Clustering code is not part of the new package surface.
