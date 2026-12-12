@@ -1,6 +1,6 @@
 """Compatibility adapter around the current LLM-based guidance retriever."""
 
-from .models import RetrievalQuery, RetrievalResult
+from .models import RetrievalMatch, RetrievalQuery, RetrievalResult
 
 
 class GuidanceRetriever:
@@ -32,23 +32,19 @@ class GuidanceRetriever:
         retrieved = retrieve_guidance(
             **retrieval_kwargs
         )
-        guidance, summary, matched, node_id, explanation = retrieved[:5]
+        guidance, summary, node_id, explanation = retrieved[:4]
         matches = []
-        if len(retrieved) > 5:
-            from .models import RetrievalMatch
-
+        if len(retrieved) > 4:
             matches = [
                 RetrievalMatch(
-                    summary=match["summary"],
                     node_id=match["node_id"],
                     explanation=match["explanation"],
                 )
-                for match in retrieved[5]
+                for match in retrieved[4]
             ]
         elif node_id:
             matches = [
                 RetrievalMatch(
-                    summary=matched,
                     node_id=node_id,
                     explanation=explanation,
                 )
@@ -56,7 +52,6 @@ class GuidanceRetriever:
         return RetrievalResult(
             guidance,
             summary,
-            matched,
             node_id,
             explanation,
             matches,

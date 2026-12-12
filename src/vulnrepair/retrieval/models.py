@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 
 @dataclass
 class RetrievalMatch:
-    summary: str | None
     node_id: str | None
     explanation: str | None
 
@@ -25,7 +24,6 @@ class RetrievalQuery:
 class RetrievalResult:
     guidance: str
     vulnerability_summary: str
-    matched_summary: str | None
     matched_node_id: str | None
     explanation: str | None
     matches: list[RetrievalMatch] = field(default_factory=list)
