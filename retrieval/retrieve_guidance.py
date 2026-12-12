@@ -31,12 +31,11 @@ SIMILAR_NODE_SELECTION_TEMPLATE = """
 
         The tree includes node IDs, depths, and child IDs to show its structure. Each node's summary is its vulnerability summary; use summaries and guidance to compare the nodes. Return the node ID exactly as shown.
 
-        Return exactly the {top_k} most similar nodes, ranked from best to worst.
-        For each match, use these labels with a newline after each value:
-        MATCH_<rank>_SUMMARY: <summary>
-        MATCH_<rank>_NODE_ID: <node_id>
-        MATCH_<rank>_EXPLANATION: <explanation>
-        For top_k=1, you may instead use the legacy labels MOST_SIMILAR_SUMMARY, MOST_SIMILAR_NODE_ID, and EXPLANATION.
+        Return a JSON object with a "matches" array containing exactly {top_k} objects,
+        ranked from best to worst. Do not wrap the JSON in Markdown fences.
+        Each object must contain:
+        - "node_id": the selected node's exact ID
+        - "explanation": why this node matches the vulnerability
 
         VULNERABILITY SUMMARY:
         {vuln_code_summary}
@@ -45,6 +44,41 @@ SIMILAR_NODE_SELECTION_TEMPLATE = """
         JSON TREE:
         {compact_tree}
         """
+
+
+def _similar_node_output_schema() -> dict:
+    """Define the structured response expected from the node-selection prompt."""
+    return {
+        "type": "object",
+        "properties": {
+            "matches": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "node_id": {"type": "string"},
+                        "explanation": {"type": "string"},
+                    },
+                    "required": ["node_id", "explanation"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["matches"],
+        "additionalProperties": False,
+    }
+
+
+def _strip_json_code_fence(output: str) -> str:
+    lines = output.strip().splitlines()
+    if (
+        len(lines) >= 3
+        and lines[0].strip().startswith("```")
+        and lines[-1].strip() == "```"
+    ):
+        return "\n".join(lines[1:-1]).strip()
+    return output.strip()
+
 
 def extract_ollama_response(response: Any) -> str:
     if response is None:
@@ -78,7 +112,12 @@ def extract_ollama_response(response: Any) -> str:
 
 def process_vulnerable_code(client, provider, model, code: str, cwe_id: str, detail_level: Optional[str], description: Optional[str]):
     # Generate a summary of the vulnerable code 
-    log_prompt_template("vulnerable_code_summary", VULNERABLE_CODE_SUMMARY_TEMPLATE)
+    log_prompt_template(
+        "vulnerable_code_summary",
+        VULNERABLE_CODE_SUMMARY_TEMPLATE,
+        provider=provider,
+        model=model,
+    )
     prompt = VULNERABLE_CODE_SUMMARY_TEMPLATE.format(
         detail_level=(detail_level or "").upper(),
         code=code,
@@ -141,14 +180,20 @@ def retrieve_most_similar_summary(
 ):
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
         raise ValueError("top_k must be a positive integer")
+    compact_tree_data = _retrieval_tree_representation(tree)
     compact_tree = json.dumps(
-        _retrieval_tree_representation(tree),
+        compact_tree_data,
         ensure_ascii=False,
         separators=(",", ":"),
     )
+    # show shape of compact_tree for debugging
+    print(f"COMPACT TREE NUMBER OF NODES: {len(compact_tree_data['nodes'])}")
+    # print(f"COMPACT TREE: {compact_tree}")
     log_prompt_template(
         "similar_node_selection",
         SIMILAR_NODE_SELECTION_TEMPLATE,
+        provider=provider,
+        model=model,
     )
     prompt = SIMILAR_NODE_SELECTION_TEMPLATE.format(
         vuln_code_summary=vuln_code_summary,
@@ -157,87 +202,69 @@ def retrieve_most_similar_summary(
         compact_tree=compact_tree,
         top_k=top_k,
     )
-    # print("words in the prompt: " + str(len(prompt.split(" "))))
-    # print("words in the tree: " + str(len(compact_tree.split(" "))))
-    # print("PROMPT:\n" + prompt)
+    output_schema = _similar_node_output_schema()
+
     if provider == "openai":
         response = client.responses.create(
             model=model,
             input=[{"role": "user", "content": prompt}],
+            text={
+                "format": {
+                    "type": "json_schema",
+                    "name": "similar_node_matches",
+                    "strict": True,
+                    "schema": output_schema,
+                }
+            },
         )
         output = response.output_text.strip()
     elif provider == "ollama":
-        try:
-            response = client.generate(model=model, prompt=prompt)
-        except Exception as exc:
-            return f"[ollama error: {exc}]"
+        response = client.generate(
+            model=model,
+            prompt=prompt,
+            format=output_schema,
+        )
         output = extract_ollama_response(response)
     else:
         raise ValueError(f"Unsupported provider: {provider}")
+    output = _strip_json_code_fence(output)
+    if not output:
+        status = getattr(response, "status", None)
+        incomplete_details = getattr(response, "incomplete_details", None)
+        done_reason = getattr(response, "done_reason", None)
+        raise ValueError(
+            f"{provider} model {model} returned empty structured output "
+            f"(status={status!r}, incomplete_details={incomplete_details!r}, "
+            f"done_reason={done_reason!r})"
+        )
+    try:
+        data = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"{provider} model {model} returned invalid node-selection JSON: "
+            f"{output[:200]!r}"
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("matches"), list):
+        raise ValueError("Node-selection response must contain a 'matches' array")
+    matches = data["matches"]
+    if len(compact_tree_data["nodes"]) >= top_k and len(matches) != top_k:
+        raise ValueError(
+            f"Node-selection response returned {len(matches)} matches; expected {top_k}"
+        )
+    for match in matches:
+        if not isinstance(match, dict) or not all(
+            isinstance(match.get(field), str)
+            for field in ("node_id", "explanation")
+        ):
+            raise ValueError(
+                "Each node-selection match must contain string node_id and "
+                "explanation fields"
+            )
 
-    # Find the id, summary and explanation in the response
-    matches = []
-    for line in output.splitlines():
-        if line.startswith("MOST_SIMILAR_SUMMARY:"): 
-            match_summary = line[len("MOST_SIMILAR_SUMMARY:"):].strip()
-        elif line.startswith("MOST_SIMILAR_NODE_ID:"):
-            match_node_id = line[len("MOST_SIMILAR_NODE_ID:"):].strip()
-        elif line.startswith("EXPLANATION:"):
-            match_explanation = line[len("EXPLANATION:"):].strip()
-
+    first = matches[0]
     if top_k == 1:
-        most_similar_summary = next(
-            (line[len("MOST_SIMILAR_SUMMARY:"):].strip()
-             for line in output.splitlines()
-             if line.startswith("MOST_SIMILAR_SUMMARY:")),
-            None,
-        )
-        most_similar_node_id = next(
-            (line[len("MOST_SIMILAR_NODE_ID:"):].strip()
-             for line in output.splitlines()
-             if line.startswith("MOST_SIMILAR_NODE_ID:")),
-            None,
-        )
-        explanation = next(
-            (line[len("EXPLANATION:"):].strip()
-             for line in output.splitlines()
-             if line.startswith("EXPLANATION:")),
-            None,
-        )
-        return most_similar_summary, most_similar_node_id, explanation
-
-    for rank in range(1, top_k + 1):
-        summary_prefix = f"MATCH_{rank}_SUMMARY:"
-        node_prefix = f"MATCH_{rank}_NODE_ID:"
-        explanation_prefix = f"MATCH_{rank}_EXPLANATION:"
-        matches.append({
-            "summary": next(
-                (line[len(summary_prefix):].strip()
-                 for line in output.splitlines()
-                 if line.startswith(summary_prefix)),
-                None,
-            ),
-            "node_id": next(
-                (line[len(node_prefix):].strip()
-                 for line in output.splitlines()
-                 if line.startswith(node_prefix)),
-                None,
-            ),
-            "explanation": next(
-                (line[len(explanation_prefix):].strip()
-                 for line in output.splitlines()
-                 if line.startswith(explanation_prefix)),
-                None,
-            ),
-        })
-    matches = [match for match in matches if match["node_id"] is not None]
-    first = matches[0] if matches else {"summary": None, "node_id": None, "explanation": None}
-    return (
-        first["summary"],
-        first["node_id"],
-        first["explanation"],
-        matches,
-    )
+        return first["node_id"], first["explanation"]
+    return first["node_id"], first["explanation"], matches
 
 
 def retrieve_subtree(node_id: str, tree: dict):
@@ -275,12 +302,74 @@ def retrieve_parent(depth: int, tree: dict, child_node_id: str):
 
 
 def extract_guidance(subtree: list):
-    # print("Extracting guidance from subtree:")
-    # print(subtree)
-    guidance = ""
+    """Format deduplicated guidance as a depth-aware tree."""
+    nodes_by_id = {}
     for node in subtree:
-        guidance += f"Depth {node['depth']}: {node['guidance']}\n"
-    return guidance
+        if not isinstance(node, dict):
+            continue
+        node_id = node.get("node_id")
+        if node_id is None:
+            continue
+        nodes_by_id[str(node_id)] = node
+
+    if not nodes_by_id:
+        return ""
+
+    # Only retained nodes should participate in child/parent relationships.
+    child_to_parent = {}
+    for parent in nodes_by_id.values():
+        for child_id in parent.get("children") or []:
+            child_to_parent[str(child_id)] = str(parent["node_id"])
+
+    roots = [
+        node
+        for node in nodes_by_id.values()
+        if str(node["node_id"]) not in child_to_parent
+    ]
+    if not roots:
+        roots = list(nodes_by_id.values())
+
+    def node_sort_key(node):
+        try:
+            depth = int(node.get("depth", 0))
+        except (TypeError, ValueError):
+            depth = 0
+        return (-depth, str(node.get("node_id", "")))
+
+    def render(node_id: str, level: int, visited: set):
+        if node_id in visited:
+            return []
+        visited.add(node_id)
+        node = nodes_by_id[node_id]
+        node_guidance = node.get("guidance")
+        prefix = "" if level == 0 else f"{'    ' * (level - 1)}    -> "
+        content = f"[{node_id}]"
+        if node_guidance:
+            content += f" {node_guidance}"
+        lines = [f"{prefix}{content}"]
+
+        children = [
+            nodes_by_id[str(child_id)]
+            for child_id in node.get("children") or []
+            if str(child_id) in nodes_by_id
+        ]
+        children.sort(key=node_sort_key)
+        for child in children:
+            lines.extend(render(str(child["node_id"]), level + 1, visited))
+        return lines
+
+    visited = set()
+    lines = []
+    for root in sorted(roots, key=node_sort_key):
+        lines.extend(render(str(root["node_id"]), 0, visited))
+
+    # Include any nodes not reached due to missing or inconsistent children.
+    for node in sorted(nodes_by_id.values(), key=node_sort_key):
+        node_id = str(node["node_id"])
+        if node_id not in visited:
+            lines.extend(render(node_id, 0, visited))
+
+    return "\n".join(lines).rstrip() + ("\n" if lines else "")
 
 
 def retrieve_guidance(
@@ -308,21 +397,25 @@ def retrieve_guidance(
             "vuln_code",
             "cwe_id",
             "vuln_code_summary",
-            "most_similar_summary",
             "most_similar_summary_id",
             "explanation",
             "top_k_matches",
+            "top_k",
         ])
 
     # 2. Check if the exact vulnerable code snippet is already in the cache
-    cache_hit = cache_df[cache_df['vuln_code'] == vul_code]
+    if "top_k" not in cache_df.columns:
+        cache_df["top_k"] = 1
+    cached_top_k = pd.to_numeric(cache_df["top_k"], errors="coerce").fillna(1)
+    cache_hit = cache_df[
+        (cache_df["vuln_code"] == vul_code) & (cached_top_k == top_k)
+    ]
     matches = []
 
     if not cache_hit.empty:
         print("Cache hit! Retrieving LLM responses from CSV cache...")
         vuln_code_summary = cache_hit.iloc[0]['vuln_code_summary']
-        most_similar_summary = cache_hit.iloc[0]['most_similar_summary']
-        most_similar_summary_id = str(cache_hit.iloc[0]['most_similar_summary_id'])
+        most_similar_node_id = str(cache_hit.iloc[0]['most_similar_summary_id'])
         explanation = cache_hit.iloc[0]['explanation']
         if "top_k_matches" in cache_hit.columns:
             serialized_matches = cache_hit.iloc[0]["top_k_matches"]
@@ -330,13 +423,21 @@ def retrieve_guidance(
                 try:
                     cached_matches = json.loads(serialized_matches)
                     if isinstance(cached_matches, list):
-                        matches = cached_matches
+                        matches = [
+                            {
+                                "node_id": match["node_id"],
+                                "explanation": match.get("explanation"),
+                            }
+                            for match in cached_matches
+                            if isinstance(match, dict)
+                            and isinstance(match.get("node_id"), str)
+                            and match["node_id"]
+                        ]
                 except json.JSONDecodeError:
                     matches = []
         if top_k > 1 and not matches:
             matches = [{
-                "summary": most_similar_summary,
-                "node_id": most_similar_summary_id,
+                "node_id": most_similar_node_id,
                 "explanation": explanation,
             }]
     else:
@@ -354,25 +455,23 @@ def retrieve_guidance(
             top_k=top_k,
         )
         if top_k == 1:
-            most_similar_summary, most_similar_node_id, explanation = retrieved_matches
-            matches = [{
-                "summary": most_similar_summary,
-                "node_id": most_similar_node_id,
-                "explanation": explanation,
-            }]
+            most_similar_node_id, explanation = retrieved_matches
+            matches = [{"node_id": most_similar_node_id, "explanation": explanation}]
         else:
-            most_similar_summary, most_similar_node_id, explanation, matches = retrieved_matches
-        most_similar_summary_id = most_similar_node_id
-        
+            most_similar_node_id, explanation, matches = retrieved_matches
+        print(
+            f"Retrieved {len(matches)} matching nodes for CWE {cwe_id}, "
+            f"ids: {[match['node_id'] for match in matches]}"
+        )
         # 3. Save the new LLM generations to the cache and write to CSV
         new_row = pd.DataFrame([{
             "vuln_code": vul_code,
             "cwe_id": cwe_id,
             "vuln_code_summary": vuln_code_summary,
-            "most_similar_summary": most_similar_summary,
-            "most_similar_summary_id": most_similar_summary_id,
+            "most_similar_summary_id": most_similar_node_id,
             "explanation": explanation,
             "top_k_matches": json.dumps(matches, ensure_ascii=False),
+            "top_k": top_k,
         }])
         cache_df = pd.concat([cache_df, new_row], ignore_index=True)
         cache_df.to_csv(cache_path, index=False)
@@ -388,10 +487,16 @@ def retrieve_guidance(
             seen_node_ids.add(match["node_id"])
             guidance_subtree.extend(retrieve_subtree(str(match["node_id"]), tree_json))
     else:
-        guidance_subtree = retrieve_subtree(most_similar_summary_id, tree_json)
+        guidance_subtree = retrieve_subtree(most_similar_node_id, tree_json)
     # print(guidance_subtree)
     guidance = extract_guidance(guidance_subtree)
+    # print("------------------------ RETRIEVED GUIDANCE ------------------------")
+    # print(guidance)
+    # print("--------------------------------------------------------------------")
     log_retrieval_call(
+        provider=provider,
+        model=model,
+        top_k=top_k,
         cwe_id=cwe_id,
         cve_id=cve_id,
         vulnerable_code=vul_code,
@@ -399,8 +504,7 @@ def retrieve_guidance(
         input_tree=tree_json,
         guidance=guidance,
         vulnerability_summary=vuln_code_summary,
-        matched_summary=most_similar_summary,
-        matched_node_id=most_similar_summary_id,
+        matched_node_id=most_similar_node_id,
         explanation=explanation,
         nodes=guidance_subtree,
         cache_hit=not cache_hit.empty,
@@ -411,12 +515,11 @@ def retrieve_guidance(
         return (
             guidance,
             vuln_code_summary,
-            most_similar_summary,
-            most_similar_summary_id,
+            most_similar_node_id,
             explanation,
             matches,
         )
-    return guidance, vuln_code_summary, most_similar_summary, most_similar_summary_id, explanation
+    return guidance, vuln_code_summary, most_similar_node_id, explanation
 
 
 def remove_first_line(text: Optional[str]) -> str:
