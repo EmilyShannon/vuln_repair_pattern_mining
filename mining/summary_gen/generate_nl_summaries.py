@@ -12,6 +12,8 @@ from ollama import Client
 from ollama._types import ResponseError as OllamaResponseError
 from dotenv import load_dotenv
 
+from vulnrepair.naming import safe_model_name
+
 argparse = argparse.ArgumentParser(description="Generate natural language summaries of vulnerability-fixing commits")
 argparse.add_argument(
     "--input",
@@ -152,7 +154,7 @@ def generate_summaries_openai(patch: str, cwe_id: str, commit_message: str, empt
     responses = []
     logs = []
     for i in range(k):
-        time.sleep(1)  # Sleep between requests to avoid rate limits
+        # time.sleep(1)  # Sleep between requests to avoid rate limits
         response = client.responses.create(
             model=model_name,
             input=[
@@ -261,7 +263,7 @@ if args.target_language:
 
     
 # Sanitize model name for use in filename (replace invalid Windows filename characters)
-safe_model_name = model_name.replace(":", "_").replace("/", "_").replace("\\", "_")
+sanitized_model_name = safe_model_name(model_name)
 
 output_dir = (
     Path(__file__).resolve().parents[2]
@@ -269,7 +271,7 @@ output_dir = (
     / "summaries"
     / dataset_name
     / provider
-    / safe_model_name
+    / sanitized_model_name
 )
 
 # Ensure the output directory exists (create any missing parent directories).
