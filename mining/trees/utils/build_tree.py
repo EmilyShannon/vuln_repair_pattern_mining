@@ -108,35 +108,52 @@ def get_llm(config):
             f"Unsupported provider: {config.provider}"
         )
 
-def generate_response(config, prompt):
+def generate_response(config, prompt, output_schema=None):
     if config.provider == "openai":
         client = OpenAI(api_key=OPENAI_API_KEY)
 
-        response = client.responses.create(
-            model=config.model,
-            temperature=config.temperature,
-            input=prompt,
-            max_output_tokens=config.max_tokens,
-        )
+        request = {
+            "model": config.model,
+            "input": prompt,
+            "max_output_tokens": config.max_tokens,
+        }
+        model_name = config.model.casefold()
+        if not (
+            model_name.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+        ):
+            request["temperature"] = config.temperature
+        if output_schema is not None:
+            request["text"] = {
+                "format": {
+                    "type": "json_schema",
+                    "name": "tree_node_groups",
+                    "strict": True,
+                    "schema": output_schema,
+                }
+            }
+        response = client.responses.create(**request)
 
         return response.output_text
 
     elif config.provider == "ollama":
         client = ollama.Client()
 
-        response = client.chat(
-            model=config.model,
-            messages=[
+        request = {
+            "model": config.model,
+            "messages": [
                 {
                     "role": "user",
                     "content": prompt,
                 }
             ],
-            options={
+            "options": {
                 "num_predict": config.max_tokens,
                 "temperature": config.temperature,
             },
-        )
+        }
+        if output_schema is not None:
+            request["format"] = output_schema
+        response = client.chat(**request)
 
         return response["message"]["content"]
 
@@ -144,6 +161,30 @@ def generate_response(config, prompt):
         raise ValueError(
             f"Unsupported provider: {config.provider}"
         )
+
+
+def _grouping_output_schema() -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "reasoning": {"type": "string"},
+            "groups": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "start": {"type": "integer"},
+                        "end": {"type": "integer"},
+                        "strategy": {"type": "string"},
+                    },
+                    "required": ["start", "end", "strategy"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["reasoning", "groups"],
+        "additionalProperties": False,
+    }
 
 def parse_llm_response(response) -> str:
     """Extract string from LLM response"""
@@ -367,6 +408,13 @@ def build_leaf_nodes(patches: DataFrame) -> List[TreeNode]:
         patch_id = str(patch["patch_id"])
         features = extract_patch_features(patch)
         summary = patch.get("summary", f"Patch {patch_id}")
+        guidance = patch.get("strategy_summary")
+        if pd.isna(guidance):
+            guidance = patch.get("guidance")
+        if pd.isna(guidance):
+            guidance = None
+        elif guidance is not None:
+            guidance = str(guidance).strip() or None
         label = f"Patch {patch_id}"
         raw_patch = patch.get("patch", f"Patch {patch_id}")
         cve_id = patch.get("cve_id")
@@ -390,7 +438,7 @@ def build_leaf_nodes(patches: DataFrame) -> List[TreeNode]:
             label=label,
             summary=summary,
             raw_patch=raw_patch,
-            guidance=None,
+            guidance=guidance,
             features=features,
             provenance={"source": "leaf", "patch_id": patch_id},
             cve_id=cve_id,
@@ -483,10 +531,24 @@ All IDs from 0 to {len(nodes) - 1} must be covered exactly once.
     llm = get_llm(config)
     
     try:
-        response = generate_response(config, prompt)
+        response = generate_response(
+            config,
+            prompt,
+            output_schema=_grouping_output_schema(),
+        )
         data = parse_json(parse_llm_response(response))
-        
-        groups_data = data.get("groups", [])
+        if not isinstance(data, dict):
+            raise ValueError("Grouping response must be a JSON object")
+        if set(data) != {"reasoning", "groups"}:
+            raise ValueError(
+                "Grouping response must contain only 'reasoning' and 'groups'; "
+                f"received keys: {sorted(data)}"
+            )
+        if not isinstance(data["reasoning"], str):
+            raise ValueError("Grouping response 'reasoning' must be a string")
+        groups_data = data["groups"]
+        if not isinstance(groups_data, list):
+            raise ValueError("Grouping response 'groups' must be an array")
         if not groups_data:
             raise ValueError("No groups returned")
         
@@ -504,7 +566,21 @@ All IDs from 0 to {len(nodes) - 1} must be covered exactly once.
                     f"{sorted(missing_fields)}; received keys: "
                     f"{sorted(group_data.keys())}"
                 )
+            extra_fields = group_data.keys() - {"start", "end", "strategy"}
+            if extra_fields:
+                raise ValueError(
+                    f"Group {group_index} contains unexpected field(s) "
+                    f"{sorted(extra_fields)}"
+                )
             start, end = group_data["start"], group_data["end"]
+            if type(start) is not int or type(end) is not int:
+                raise ValueError(
+                    f"Group {group_index} 'start' and 'end' must be integers"
+                )
+            if not isinstance(group_data["strategy"], str):
+                raise ValueError(
+                    f"Group {group_index} 'strategy' must be a string"
+                )
             for i in range(start, end + 1):
                 if i in covered or i < 0 or i >= len(nodes):
                     raise ValueError(f"Invalid coverage at ID {i}")
@@ -550,6 +626,22 @@ def compute_detail_level(current_depth: int, estimated_max_depth: int) -> str:
 def get_layer_context(current_depth, estimated_max_depth, tree_type: str = "repair"):
     relative_pos = current_depth / max(estimated_max_depth, 1)
     
+    if current_depth == 0:
+        if tree_type == "vulnerability":
+            return """LAYER 0 (LEAF):
+
+GUIDANCE:
+Describe the specific vulnerability mechanism represented by this individual case.
+Use the summary and repair patch context to identify concrete conditions and impact.
+Keep the guidance specific, concise, and free of language-specific implementation details.
+"""
+        return """LAYER 0 (LEAF):
+
+GUIDANCE:
+Generate specific repair guidance for this individual patch.
+Describe the defensive action or safety condition that the repair establishes.
+Use the vulnerability and strategy summaries to focus on the repair principle, not code details.
+"""
     if tree_type == "vulnerability":
         if relative_pos < 0.35:
             return """LAYER 1 (SPECIFIC):
@@ -679,7 +771,22 @@ def generate_node_guidance(
     group_labels = [n.features.get("group_label", "") for n in children if n.features.get("group_label")]
     all_patches = [p for n in children for p in n.patches]
     
-    context_lines = [f"- {s}" for s in child_summaries[:6]]
+    if current_depth == 0:
+        context_lines = []
+        for node in children:
+            context_lines.append(f"- Vulnerability summary: {node.summary}")
+            raw_patch_features = node.features.get("raw_patch")
+            strategy = (
+                raw_patch_features.get("strategy_summary")
+                if isinstance(raw_patch_features, dict)
+                else None
+            )
+            if strategy:
+                context_lines.append(f"- Strategy summary: {strategy}")
+            if node.raw_patch:
+                context_lines.append(f"- Patch context: {shorten(str(node.raw_patch), 500)}")
+    else:
+        context_lines = [f"- {s}" for s in child_summaries[:6]]
     context_text = "\n".join(context_lines)
     layer_context = get_layer_context(current_depth, estimated_max_depth, config.tree_type)
     
@@ -855,6 +962,24 @@ Guidance:
         return label, summary, guidance
 
 
+def generate_leaf_guidance(
+    leaf: TreeNode,
+    estimated_max_depth: int,
+    config: TreeConfig,
+) -> str:
+    """Generate repair guidance for one leaf node using a depth-0 prompt."""
+    _, _, guidance = generate_node_guidance(
+        [leaf],
+        current_depth=0,
+        detail_level="high",
+        estimated_max_depth=estimated_max_depth,
+        config=config,
+    )
+    if guidance.startswith("[FALLBACK]") and leaf.guidance:
+        return leaf.guidance
+    return guidance
+
+
 def abstract_group(
     children: List[TreeNode],
     new_depth: int,
@@ -931,6 +1056,11 @@ def build_tree(
     current_nodes = build_leaf_nodes(patches)
     
     for node in current_nodes:
+        node.guidance = generate_leaf_guidance(
+            node,
+            estimated_max_depth=estimated_max_depth,
+            config=config,
+        )
         all_nodes[node.node_id] = node
     
     current_depth = 1
@@ -1045,8 +1175,8 @@ def create_experiment_package(
     layer_guidances: Dict[int, LayerGuidance] = {}
     layer_stats: List[Dict[str, Any]] = []
     
-    # Traverse through all valid abstraction layers starting from depth 1 up to the max tree depth
-    for current_depth in range(1, max_depth + 1):
+    # Include individual leaf guidance as depth 0 alongside abstraction layers.
+    for current_depth in range(0, max_depth + 1):
         layer_data = extract_layer_guidance(all_nodes, current_depth)
         
         # Keep track of structural details only if the layer actually holds processed elements

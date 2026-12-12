@@ -11,15 +11,15 @@ class TreeConfig:
     """Configuration options for building a guidance tree."""
 
     min_group_size: int = 1
-    max_group_size: int = 6
+    max_group_size: int = 100
     min_nodes_to_continue: int = 1
-    max_depth: int = 10
+    max_depth: int = 100
     force_merge_threshold: int = 2
     temperature: float = 0.0
     model: str = "gpt-4o"
     provider: str = "openai"
     tree_type: str = "combined"
-    max_tokens: int = 100000
+    max_tokens: int = 1000000
 
 
 @dataclass
