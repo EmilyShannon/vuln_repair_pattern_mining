@@ -52,6 +52,7 @@ setup(
         "openai>=1.30",
         "pandas>=2.0",
         "python-dotenv>=1.0",
+        "scipy>=1.10",
         "tqdm>=4.66",
     ],
     extras_require={

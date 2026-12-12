@@ -45,7 +45,7 @@ def test_directory_runner_queries_each_tree_and_matches_cve_on_returned_path(
 
         def retrieve(self, query):
             self.queries.append(query)
-            return RetrievalResult("", "", "", "leaf", "")
+            return RetrievalResult("", "", "leaf", "")
 
     retriever = FakeRetriever()
     cache_dir = tmp_path / "cache"
@@ -92,6 +92,6 @@ def test_directory_runner_fails_when_returned_path_has_different_cve(tmp_path):
 
     class WrongNodeRetriever:
         def retrieve(self, query):
-            return RetrievalResult("", "", "", "other", "")
+            return RetrievalResult("", "", "other", "")
 
     assert run_tree_directory(tree_dir, WrongNodeRetriever()) == 1

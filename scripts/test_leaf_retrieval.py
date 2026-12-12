@@ -4,12 +4,13 @@
 import argparse
 import hashlib
 import json
-import time
 import re
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from dotenv import load_dotenv
+from vulnrepair.naming import safe_model_name
 from vulnrepair.retrieval import GuidanceRetriever, RetrievalQuery
 
 load_dotenv()
@@ -18,6 +19,7 @@ _CWE_PATTERN = re.compile(r"CWE-\d+", re.IGNORECASE)
 _TIMESTAMPED_CWE_DIRECTORY_PATTERN = re.compile(
     r"^(CWE-\d+)_(\d{10}|\d{8}_\d{6})$", re.IGNORECASE
 )
+_CACHE_TIMESTAMP_PATTERN = re.compile(r"^\d{8}_\d{6}(?:_\d+)?$")
 
 
 def evaluate_retrieval_result(
@@ -26,19 +28,23 @@ def evaluate_retrieval_result(
     from retrieval.retrieve_guidance import retrieve_subtree
 
     nodes_by_id = {node["node_id"]: node for node in tree["nodes"].values()}
-    matched_node = nodes_by_id.get(result.matched_node_id)
-    matched_cve = (
-        str(matched_node.get("cve_id"))
-        if matched_node and matched_node.get("cve_id")
-        else None
+    matched_node_ids = []
+    if result.matched_node_id:
+        matched_node_ids.append(str(result.matched_node_id))
+    matched_node_ids.extend(
+        str(match.node_id)
+        for match in result.matches
+        if match.node_id and str(match.node_id) not in matched_node_ids
     )
-    returned_nodes = (
-        retrieve_subtree(result.matched_node_id, tree)
-        if result.matched_node_id
-        else []
+    correct_cve_returned = any(
+        str(nodes_by_id[node_id].get("cve_id")) == expected_cve
+        for node_id in matched_node_ids
+        if node_id in nodes_by_id and nodes_by_id[node_id].get("cve_id")
     )
+    returned_nodes = []
+    for node_id in matched_node_ids:
+        returned_nodes.extend(retrieve_subtree(node_id, tree))
     returned_node_ids = {node["node_id"] for node in returned_nodes}
-    correct_cve_returned = matched_cve == expected_cve
     expected_node_in_path = expected_node_id in returned_node_ids
     return correct_cve_returned, expected_node_in_path, returned_node_ids
 
@@ -56,12 +62,62 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider",
+        "--retrieval-provider",
         choices=("openai", "ollama"),
         required=True,
-        help="LLM provider",
+        dest="provider",
+        help="Retrieval LLM provider",
     )
-    parser.add_argument("--model", required=True, help="Provider model name")
     parser.add_argument(
+        "--model",
+        "--retrieval-model",
+        required=True,
+        dest="model",
+        help="Retrieval model name",
+    )
+    parser.add_argument(
+        "--tree-provider",
+        choices=("openai", "ollama"),
+        help="Provider used to build the selected tree",
+    )
+    parser.add_argument(
+        "--tree-model",
+        help="Model used to build the selected tree",
+    )
+    parser.add_argument(
+        "--summary-provider",
+        choices=("openai", "ollama"),
+        help="Provider used to generate the summaries used to build this tree",
+    )
+    parser.add_argument(
+        "--summary-model",
+        help="Model used to generate the summaries used to build this tree",
+    )
+    parser.add_argument(
+        "--run-start",
+        type=float,
+        default=None,
+        help=(
+            "Unix timestamp recorded before the pipeline started; "
+            "only CWE tree directories created at or after this time are checked"
+        ),
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=1,
+        help="Number of top-k results to return",
+    )
+    cache_options = parser.add_mutually_exclusive_group()
+    cache_options.add_argument(
+        "--cache",
+        action="store_true",
+        help=(
+            "Use a persistent cache directory shared by the same model "
+            "configuration, with one CSV per CWE"
+        ),
+    )
+    cache_options.add_argument(
         "--cache-path",
         type=Path,
         help=(
@@ -122,6 +178,7 @@ def run_retrieval_checks(
     description: str | None,
     cache_path: str,
     tree_file: Path | str = "<tree>",
+    top_k: int = 1,
 ) -> dict:
     nodes = tree.get("nodes")
     if not isinstance(nodes, dict):
@@ -140,6 +197,7 @@ def run_retrieval_checks(
             description=description,
             tree=tree,
             cache_path=cache_path,
+            top_k=top_k,
         )
         print(f"Calling GuidanceRetriever.retrieve for {cve_id} (node {node_id})")
         try:
@@ -161,13 +219,18 @@ def run_retrieval_checks(
 
         matched = correct_cve_returned or expected_node_in_path
         matched_node = nodes_by_id.get(result.matched_node_id)
-        print(
-            f"{'PASS' if matched else 'FAIL'} {cve_id}: "
-            f"query node={node_id}, matched={result.matched_node_id}, "
-            f"matched CVE={matched_node.get('cve_id') if matched_node else None}, "
-            f"expected node in path={expected_node_in_path}, "
-            f"path nodes={','.join(sorted(returned_node_ids))}"
-        )
+        matched_node_ids = [result.matched_node_id] + [
+            match.node_id
+            for match in result.matches
+            if match.node_id and match.node_id != result.matched_node_id
+        ]
+        # print(
+        #     f"{'PASS' if matched else 'FAIL'} {cve_id}: "
+        #     f"query node={node_id}, matched={matched_node_ids}, "
+        #     f"matched CVE={matched_node.get('cve_id') if matched_node else None}, "
+        #     f"expected node in path={expected_node_in_path}, "
+        #     f"path nodes={','.join(sorted(returned_node_ids))}"
+        # )
         if matched:
             metrics["correct"] += 1
         else:
@@ -179,7 +242,7 @@ def run_retrieval_checks(
                     "tree_file": str(tree_file),
                     "node_id": node_id,
                     "cve_id": cve_id,
-                    "matched_node_id": result.matched_node_id,
+                    "matched_node_ids": matched_node_ids,
                     "returned_node_ids": sorted(returned_node_ids),
                     "error": None,
                 }
@@ -227,7 +290,14 @@ def _cache_path_for_tree(
     trees_dir: Path,
     cache_dir: Path,
     tree_count: int,
+    cwe_id: str | None = None,
+    cache_per_cwe: bool = False,
 ) -> Path:
+    if cache_per_cwe:
+        if not cwe_id:
+            raise ValueError("A CWE ID is required for per-CWE cache paths")
+        return cache_dir / f"{safe_model_name(cwe_id)}.csv"
+
     relative_path = tree_file.relative_to(trees_dir).as_posix()
     cache_key = hashlib.sha256(relative_path.encode("utf-8")).hexdigest()[:16]
     if base_path is not None:
@@ -236,6 +306,40 @@ def _cache_path_for_tree(
         suffix = base_path.suffix or ".csv"
         return base_path.with_name(f"{base_path.stem}_{cache_key}{suffix}")
     return cache_dir / f"{cache_key}.csv"
+
+
+def _persistent_cache_directory(
+    cache_root: Path,
+    summary_provider: str,
+    summary_model: str,
+    tree_provider: str,
+    tree_model: str,
+    retrieval_provider: str,
+    retrieval_model: str,
+) -> Path:
+    configuration_dir = (
+        cache_root
+        / summary_provider
+        / safe_model_name(summary_model)
+        / tree_provider
+        / safe_model_name(tree_model)
+        / retrieval_provider
+        / safe_model_name(retrieval_model)
+    )
+    configuration_dir.mkdir(parents=True, exist_ok=True)
+    timestamped_directories = [
+        path
+        for path in configuration_dir.iterdir()
+        if path.is_dir() and _CACHE_TIMESTAMP_PATTERN.fullmatch(path.name)
+    ]
+    if timestamped_directories:
+        return max(timestamped_directories, key=lambda path: path.name)
+
+    cache_directory = configuration_dir / time.strftime(
+        "%Y%m%d_%H%M%S", time.gmtime()
+    )
+    cache_directory.mkdir(parents=True, exist_ok=True)
+    return cache_directory
 
 
 def _create_client(provider: str):
@@ -248,7 +352,10 @@ def _create_client(provider: str):
     return Client()
 
 
-def _most_recent_tree_files(trees_dir: Path) -> list[Path]:
+def _most_recent_tree_files(
+    trees_dir: Path,
+    time_after: float | None = None,
+) -> list[Path]:
     latest_by_cwe: dict[str, tuple[float, Path]] = {}
     for directory in trees_dir.iterdir():
         if not directory.is_dir():
@@ -263,6 +370,8 @@ def _most_recent_tree_files(trees_dir: Path) -> list[Path]:
             if "_" not in timestamp
             else time.mktime(time.strptime(timestamp, "%Y%m%d_%H%M%S"))
         )
+        if time_after is not None and timestamp_value < time_after:
+            continue
         latest = latest_by_cwe.get(cwe_id)
         if latest is None or timestamp_value > latest[0]:
             latest_by_cwe[cwe_id] = (timestamp_value, directory)
@@ -274,11 +383,40 @@ def _most_recent_tree_files(trees_dir: Path) -> list[Path]:
 
 def main() -> int:
     args = parse_args()
+    cache_enabled = getattr(args, "cache", False)
     if not args.trees_dir.is_dir():
         raise ValueError(f"Tree directory does not exist: {args.trees_dir}")
 
+    persistent_cache_dir = None
+    if cache_enabled:
+        model_configuration = {
+            "summary_provider": getattr(args, "summary_provider", None),
+            "summary_model": getattr(args, "summary_model", None),
+            "tree_provider": getattr(args, "tree_provider", None),
+            "tree_model": getattr(args, "tree_model", None),
+        }
+        missing = [name for name, value in model_configuration.items() if not value]
+        if missing:
+            raise ValueError(
+                "--cache requires "
+                + ", ".join(f"--{name.replace('_', '-')}" for name in missing)
+            )
+        persistent_cache_dir = _persistent_cache_directory(
+            Path(__file__).resolve().parents[1] / "retrieval" / "caches",
+            model_configuration["summary_provider"],
+            model_configuration["summary_model"],
+            model_configuration["tree_provider"],
+            model_configuration["tree_model"],
+            args.provider,
+            args.model,
+        )
+        print(f"Using persistent per-CWE cache directory: {persistent_cache_dir}")
+
     trees_dir = args.trees_dir.resolve()
-    tree_files = _most_recent_tree_files(trees_dir)
+    tree_files = _most_recent_tree_files(
+        trees_dir,
+        getattr(args, "run_start", None),
+    )
     if not tree_files:
         raise ValueError(
             f"No timestamped CWE tree directories found in {trees_dir}"
@@ -358,12 +496,15 @@ def main() -> int:
                         "No nodes with both 'cve_id' and 'vulnerable_code'",
                     )
                 elif cve_nodes:
+                    cache_dir_for_run = persistent_cache_dir or cache_dir
                     cache_path = _cache_path_for_tree(
                         args.cache_path,
                         tree_file,
                         trees_dir,
-                        cache_dir,
+                        cache_dir_for_run,
                         len(tree_files),
+                        cwe_id=cwe_id,
+                        cache_per_cwe=cache_enabled,
                     )
                     cache_path.parent.mkdir(parents=True, exist_ok=True)
                     result = run_retrieval_checks(
@@ -374,6 +515,7 @@ def main() -> int:
                         args.description,
                         str(cache_path),
                         tree_file,
+                        getattr(args, "top_k", 1),
                     )
                     tree_metrics["correct"] += result["correct"]
                     tree_metrics["misses"] += result["misses"]
@@ -385,6 +527,7 @@ def main() -> int:
                         "cwe_id": cwe_id,
                         "tree_file": str(tree_file),
                         "queries": len(cve_nodes),
+                        "max_depth": tree.get("max_depth"),
                     }
                 )
             except Exception as error:
@@ -399,8 +542,19 @@ def main() -> int:
                     error,
                 )
 
+    max_depth_by_cwe = {}
+    for summary in tree_summaries:
+        cwe_id = summary["cwe_id"]
+        depth = summary["max_depth"]
+        if depth is not None:
+            max_depth_by_cwe[cwe_id] = max(
+                max_depth_by_cwe.get(cwe_id, depth), depth
+            )
     per_cwe = {
-        cwe_id: _metrics_with_accuracy(metrics_by_cwe[cwe_id])
+        cwe_id: {
+            **_metrics_with_accuracy(metrics_by_cwe[cwe_id]),
+            "max_depth": max_depth_by_cwe.get(cwe_id),
+        }
         for cwe_id in sorted(metrics_by_cwe)
     }
     cumulative = _empty_metrics()
@@ -419,6 +573,13 @@ def main() -> int:
         "trees_dir": str(trees_dir),
         "provider": args.provider,
         "model": args.model,
+        "retrieval_provider": args.provider,
+        "retrieval_model": args.model,
+        "summary_provider": getattr(args, "summary_provider", None),
+        "summary_model": getattr(args, "summary_model", None),
+        "tree_provider": getattr(args, "tree_provider", None),
+        "tree_model": getattr(args, "tree_model", None),
+        "top_k": getattr(args, "top_k", 1),
         "accuracy_denominator": (
             "all eligible queries plus query/tree errors; misses and errors "
             "both reduce accuracy and are listed separately"

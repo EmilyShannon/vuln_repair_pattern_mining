@@ -162,10 +162,30 @@ python scripts/generate_summaries_and_trees.py \
 
 By default this processes all usable rows and CWE IDs in
 `data/extracted/primevul_train_cleaned_final.csv`, generates one summary per
-row, and writes summary JSONL files and tree/guidance artifacts under
-`artifacts/primevul_train`. The input is streamed in chunks; `--max-examples`
-and repeatable `--cwe CWE-...` options are available for bounded runs. Summary
-and tree generation both make provider API calls, so a full run can take
-substantial time and incur provider charges. Use `--help` to see all options.
+row, and writes summary JSONL files under
+`mining/summaries/primevul_train/{summary-provider}/{summary-model}` and
+tree/guidance artifacts under
+`mining/trees/primevul_train/{tree-provider}/{tree-model}`. The input is
+streamed in chunks; `--max-examples` and repeatable `--cwe CWE-...` options are
+available for bounded runs. Summary and tree generation both make provider API
+calls, so a full run can take substantial time and incur provider charges. Use
+`--help` to see all options.
+
+To run the configured model bank through summary generation, tree building,
+and retrieval, passing the maximum number of source examples on the command
+line, run:
+
+```bash
+bash scripts/run_full_retireval_pipeline.sh 20
+```
+
+The model banks are configured near the top of the shell script. By default,
+the same bank is tested independently for summary generation, tree building,
+and retrieval; `top_k` values 1 and 3 are tested for retrieval. The workflow
+generates each summary dataset once, builds each summary/tree-model combination
+once from those saved summaries, then reuses each tree set for every retrieval
+model and `top_k` combination. Outputs are isolated under unique run folders,
+and retrieval reports record the summary, tree, and retrieval model selections.
+Use a smaller `max_examples` value for quick checks.
 
 Clustering code is not part of the new package surface.

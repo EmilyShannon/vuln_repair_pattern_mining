@@ -1,0 +1,9 @@
+summary_provider,summary_model,tree_provider,tree_model,retrieval_provider,retrieval_model,cwe_count,pearson_r,pearson_p,spearman_rho,spearman_p
+openai,gpt-6-luna,openai,gpt-6-luna,openai,gpt-6-luna,23,-0.3351012864594726,0.11803970273903044,-0.6042931487308887,0.002258630885591729
+openai,gpt-6-luna,openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,23,-0.17237446369467724,0.43157925572553485,-0.5514978209771637,0.0063740320100525655
+openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,23,-0.28099792408462704,0.19400472630757076,-0.445910517466863,0.03295654140106877
+openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,23,-0.2851946633370481,0.1871476755763262,-0.5703645794033508,0.004486051786681317
+ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,openai,gpt-6-luna,23,-0.16566966068106237,0.4499732251793014,-0.4046702383947832,0.05544731917264379
+ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,23,-0.3312649711063954,0.12257199458090329,-0.4049621030114453,0.05525472909261501
+ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,23,-0.23235094085323899,0.286034244780556,-0.6015051757263632,0.0023964702171850754
+ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,23,-0.266053588023347,0.21980086854968042,-0.49925978483330086,0.015292642383760716

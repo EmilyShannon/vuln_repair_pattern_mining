@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import asdict
+import importlib
 from pathlib import Path
 
 import pandas as pd
@@ -121,12 +122,12 @@ def test_guidance_retrieval_uses_existing_real_cache_without_llm_call():
     ).retrieve(query)
 
     assert result.vulnerability_summary == cached_record["vuln_code_summary"]
-    assert result.matched_summary == cached_record["most_similar_summary"]
     assert result.matched_node_id == str(cached_record["most_similar_summary_id"])
     assert result.explanation == cached_record["explanation"]
     assert result.guidance == (
-        "Depth 0: Check the vulnerable operation's preconditions.\n"
-        "Depth 1: Validate inputs before using them.\n"
+        "[root] Validate inputs before using them.\n"
+        f"    -> [{result.matched_node_id}] "
+        "Check the vulnerable operation's preconditions.\n"
     )
 
 
@@ -149,11 +150,14 @@ def test_guidance_retrieval_generates_and_caches_on_miss(tmp_path):
             self.calls = []
             self.outputs = [
                 "A use-after-free can occur while processing the object.",
-                (
-                    "MOST_SIMILAR_SUMMARY: A use-after-free during object processing.\n"
-                    "MOST_SIMILAR_NODE_ID: leaf-generated\n"
-                    "EXPLANATION: The failure involves using an object after release."
-                ),
+                json.dumps({
+                    "matches": [{
+                        "node_id": "leaf-generated",
+                        "explanation": (
+                            "The failure involves using an object after release."
+                        ),
+                    }]
+                }),
             ]
 
         def create(self, **kwargs):
@@ -178,17 +182,24 @@ def test_guidance_retrieval_generates_and_caches_on_miss(tmp_path):
 
     assert len(client.responses.calls) == 2
     assert result.vulnerability_summary.startswith("A use-after-free")
-    assert result.matched_summary == "A use-after-free during object processing."
     assert result.matched_node_id == "leaf-generated"
     assert result.explanation == "The failure involves using an object after release."
     assert result.guidance == (
-        "Depth 0: Check the vulnerable operation's preconditions.\n"
-        "Depth 1: Validate inputs before using them.\n"
+        "[root] Validate inputs before using them.\n"
+        "    -> [leaf-generated] "
+        "Check the vulnerable operation's preconditions.\n"
     )
     saved_cache = pd.read_csv(cache_path)
     assert len(saved_cache) == 1
     assert saved_cache.iloc[0]["vuln_code"] == code
     assert saved_cache.iloc[0]["most_similar_summary_id"] == "leaf-generated"
+    assert "most_similar_summary" not in saved_cache.columns
+    assert json.loads(saved_cache.iloc[0]["top_k_matches"]) == [
+        {
+            "node_id": "leaf-generated",
+            "explanation": "The failure involves using an object after release.",
+        }
+    ]
 
     class UnexpectedResponses:
         def create(self, **kwargs):
@@ -201,6 +212,54 @@ def test_guidance_retrieval_generates_and_caches_on_miss(tmp_path):
         UnexpectedClient(), "openai", "test-placeholder"
     ).retrieve(query)
     assert cached_result == result
+
+
+def test_guidance_cache_keeps_results_separate_by_top_k(tmp_path, monkeypatch):
+    retrieval_module = importlib.import_module("retrieval.retrieve_guidance")
+    cache_path = tmp_path / "cwe-cache.csv"
+    selection_calls = []
+    monkeypatch.setattr(
+        retrieval_module,
+        "process_vulnerable_code",
+        lambda **kwargs: "vulnerability summary",
+    )
+
+    def select_matches(*args, top_k):
+        selection_calls.append(top_k)
+        matches = [
+            {"node_id": f"node-{index}", "explanation": f"match {index}"}
+            for index in range(1, top_k + 1)
+        ]
+        if top_k == 1:
+            return matches[0]["node_id"], matches[0]["explanation"]
+        return matches[0]["node_id"], matches[0]["explanation"], matches
+
+    monkeypatch.setattr(
+        retrieval_module, "retrieve_most_similar_summary", select_matches
+    )
+    monkeypatch.setattr(retrieval_module, "retrieve_subtree", lambda *args: [])
+    monkeypatch.setattr(retrieval_module, "extract_guidance", lambda nodes: "")
+    monkeypatch.setattr(retrieval_module, "log_retrieval_call", lambda **kwargs: None)
+    arguments = {
+        "client": object(),
+        "provider": "openai",
+        "model": "test-model",
+        "vul_code": "unsafe()",
+        "cwe_id": "CWE-79",
+        "description": None,
+        "tree_json": {"nodes": {}},
+        "cache_path": str(cache_path),
+    }
+
+    first_top_one = retrieval_module.retrieve_guidance(**arguments, top_k=1)
+    top_three = retrieval_module.retrieve_guidance(**arguments, top_k=3)
+    cached_top_one = retrieval_module.retrieve_guidance(**arguments, top_k=1)
+
+    assert selection_calls == [1, 3]
+    assert first_top_one == cached_top_one
+    assert len(top_three[4]) == 3
+    saved_cache = pd.read_csv(cache_path)
+    assert saved_cache["top_k"].tolist() == [1, 3]
 
 
 def test_real_data_public_api_workflow(monkeypatch):

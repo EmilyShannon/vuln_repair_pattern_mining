@@ -1,0 +1,17 @@
+summary_provider,summary_model,tree_provider,tree_model,retrieval_provider,retrieval_model,top_k,cwe_count,pearson_r,pearson_p,spearman_rho,spearman_p
+openai,gpt-6-luna,openai,gpt-6-luna,openai,gpt-6-luna,1,38,-0.4017564009636946,0.012412194078075318,-0.7447641308657994,8.245336179477584e-08
+openai,gpt-6-luna,openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,1,38,-0.17797567491715227,0.2850561104775466,-0.5670354812766641,0.0002056695484427278
+openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,1,38,-0.35885787485267384,0.026930028709309,-0.6614095707321147,6.1567911520716795e-06
+openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,1,38,-0.4405989653972505,0.005631312521969043,-0.7405231125144387,1.0672680669561138e-07
+ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,openai,gpt-6-luna,1,38,-0.4309545592344906,0.006910559556488758,-0.762335536890019,2.677201157776225e-08
+ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,1,38,-0.4291277102638268,0.007179130432485318,-0.631080080788729,2.1584281760771834e-05
+ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,1,38,-0.43290950615195223,0.0066327705554255975,-0.7434748992726328,8.922858012553203e-08
+ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,1,38,-0.5125404920629507,0.0010020237907806871,-0.6881942188709163,1.7974429184669078e-06
+openai,gpt-6-luna,openai,gpt-6-luna,openai,gpt-6-luna,3,38,-0.43242934515613585,0.006700093150231927,-0.7410375036782769,1.0346554098228203e-07
+openai,gpt-6-luna,openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,3,38,-0.3235015345650818,0.04756705312640788,-0.7285496375543712,2.1548377186054849e-07
+openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,3,38,-0.388414116299294,0.015959980491746528,-0.7277672297408532,2.2531996891461596e-07
+openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,3,38,-0.36886560434528015,0.02267248917582493,-0.6723037153847373,3.7881488007475788e-06
+ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,openai,gpt-6-luna,3,38,-0.39256307135542984,0.014775272017472505,-0.6980478431564473,1.1054715598262308e-06
+ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,ollama,deepseek-v4.1-flash:cloud,3,38,-0.5193659247940245,0.0008336154398512958,-0.5918496025892557,9.086309360601873e-05
+ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,openai,gpt-6-luna,3,38,-0.454672429433727,0.004133048502191202,-0.6623991031706626,5.895871351297759e-06
+ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,3,38,-0.6620247315601845,5.993371328336741e-06,-0.6521920095026292,9.14705919439245e-06

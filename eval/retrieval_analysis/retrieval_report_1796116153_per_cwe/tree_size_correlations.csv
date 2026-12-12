@@ -1,0 +1,2 @@
+summary_provider,summary_model,tree_provider,tree_model,retrieval_provider,retrieval_model,top_k,cwe_count,pearson_r,pearson_p,spearman_rho,spearman_p
+ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,ollama,deepseek-v4.1-flash:cloud,5,38,-0.5517635587514866,0.0003295030469315784,-0.6849623600631999,2.0995547347262754e-06

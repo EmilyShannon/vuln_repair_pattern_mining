@@ -1,0 +1,7 @@
+axis,top_k,reference_model,comparison_model,reference_accuracy,comparison_accuracy,difference,paired_cwes,p_value,p_adjusted
+summary,1,"('openai', 'gpt-6-luna')","('ollama', 'deepseek-v4.1-flash:cloud')",0.7775,0.8055,0.028000000000000025,38,0.004178572233432509,0.012535716700297527
+tree,1,"('openai', 'gpt-6-luna')","('ollama', 'deepseek-v4.1-flash:cloud')",0.8035,0.7795,-0.02400000000000002,38,0.4376601139564885,0.4376601139564885
+retrieval,1,"('openai', 'gpt-6-luna')","('ollama', 'deepseek-v4.1-flash:cloud')",0.7565,0.8265,0.07000000000000006,38,0.0216551650796692,0.0433103301593384
+summary,3,"('openai', 'gpt-6-luna')","('ollama', 'deepseek-v4.1-flash:cloud')",0.8725,0.893,0.020499999999999963,38,0.004497866597920755,0.013493599793762266
+tree,3,"('openai', 'gpt-6-luna')","('ollama', 'deepseek-v4.1-flash:cloud')",0.888,0.8775,-0.010500000000000065,38,0.48931841520261865,0.48931841520261865
+retrieval,3,"('openai', 'gpt-6-luna')","('ollama', 'deepseek-v4.1-flash:cloud')",0.861,0.9045,0.04349999999999998,38,0.011258320034839954,0.02251664006967991

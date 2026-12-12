@@ -14,8 +14,19 @@ from vulnrepair.guidance import (
     TreeConfig,
 )
 from vulnrepair.repair import LLMClient, RepairRequest, Repairer
-from vulnrepair.retrieval import GuidanceRetriever, RetrievalQuery, RetrievalResult
+from vulnrepair.retrieval import (
+    GuidanceRetriever,
+    RetrievalMatch,
+    RetrievalQuery,
+    RetrievalResult,
+)
 from vulnrepair.summary import SummaryGenerationRequest, SummaryGenerator
+from vulnrepair.naming import safe_model_name
+
+
+def test_safe_model_name_is_stable_for_directory_creation():
+    assert safe_model_name("gpt-oss:120b-cloud") == "gpt-oss_120b-cloud"
+    assert safe_model_name(" provider/model name ") == "provider_model_name"
 
 
 def test_dataset_loader_normalizes_and_preserves_metadata(tmp_path):
@@ -167,6 +178,113 @@ def test_leaf_nodes_preserve_cve_id_and_vulnerable_code():
     assert serialized["vulnerable_code"] == "return user_input;"
 
 
+def test_leaf_nodes_include_strategy_guidance():
+    from mining.trees.utils import build_tree as tree_builder
+
+    patches = pd.DataFrame(
+        [
+            {
+                "patch_id": "CVE-2024-1234",
+                "summary": "Unvalidated input reaches a parser.",
+                "strategy_summary": "Validate input before parsing.",
+                "patch": "diff",
+            }
+        ]
+    )
+
+    leaf = tree_builder.build_leaf_nodes(patches)[0]
+    serialized = tree_builder.node_to_dict(leaf)
+
+    assert leaf.guidance == "Validate input before parsing."
+    assert serialized["guidance"] == "Validate input before parsing."
+
+
+def test_extract_guidance_combines_and_deduplicates_top_k_subtrees():
+    from retrieval.retrieve_guidance import extract_guidance
+
+    subtree = [
+        {
+            "node_id": "leaf-a",
+            "depth": 0,
+            "children": [],
+            "guidance": "Check leaf A.",
+        },
+        {
+            "node_id": "middle",
+            "depth": 1,
+            "children": ["leaf-a", "leaf-b"],
+            "guidance": "Validate the shared boundary.",
+        },
+        {
+            "node_id": "leaf-b",
+            "depth": 0,
+            "children": [],
+            "guidance": "Check leaf B.",
+        },
+        {
+            "node_id": "root",
+            "depth": 2,
+            "children": ["middle"],
+            "guidance": "Enforce safe handling.",
+        },
+        {
+            "node_id": "middle",
+            "depth": 1,
+            "children": ["leaf-a", "leaf-b"],
+            "guidance": "Validate the shared boundary.",
+        },
+    ]
+
+    assert extract_guidance(subtree) == (
+        "[root] Enforce safe handling.\n"
+        "    -> [middle] Validate the shared boundary.\n"
+        "        -> [leaf-a] Check leaf A.\n"
+        "        -> [leaf-b] Check leaf B.\n"
+    )
+
+
+def test_depth_zero_context_and_leaf_guidance_generation(monkeypatch):
+    from mining.trees.utils import build_tree as tree_builder
+
+    leaf = tree_builder.TreeNode(
+        node_id="leaf_1",
+        depth=0,
+        children=[],
+        patches=["1"],
+        label="Patch 1",
+        summary="Untrusted input reaches a parser.",
+        raw_patch="diff",
+        guidance="Validate input before parsing.",
+        features={
+            "raw_patch": {
+                "strategy_summary": "Validate input before parsing.",
+            }
+        },
+    )
+    monkeypatch.setattr(tree_builder, "get_llm", lambda config: object())
+    monkeypatch.setattr(
+        tree_builder,
+        "generate_response",
+        lambda config, prompt: json.dumps(
+            {
+                "label": "Validate parser input",
+                "summary": "Untrusted input reaches a parser.",
+                "guidance": "Validate parser input before processing.",
+            }
+        ),
+    )
+
+    guidance = tree_builder.generate_leaf_guidance(
+        leaf,
+        estimated_max_depth=1,
+        config=TreeConfig(provider="openai", model="test-model"),
+    )
+    layer_context = tree_builder.get_layer_context(0, 1, "repair")
+
+    assert guidance == "Validate parser input before processing."
+    assert "LAYER 0 (LEAF)" in layer_context
+
+
 def test_summary_tree_input_carries_cve_id_and_vulnerable_code():
     from mining.trees.utils import build_tree as tree_builder
 
@@ -218,6 +336,80 @@ def test_openai_tree_generation_omits_model_specific_reasoning_options(monkeypat
         "input": "prompt",
         "max_output_tokens": 100000,
     }
+
+
+def test_openai_tree_generation_omits_temperature_for_gpt6(monkeypatch):
+    from mining.trees.utils import build_tree as tree_builder
+
+    class FakeResponses:
+        def create(self, **kwargs):
+            self.kwargs = kwargs
+            return type("Response", (), {"output_text": "generated"})()
+
+    responses = FakeResponses()
+    monkeypatch.setattr(
+        tree_builder,
+        "OpenAI",
+        lambda **kwargs: type("Client", (), {"responses": responses})(),
+    )
+
+    tree_builder.generate_response(
+        TreeConfig(provider="openai", model="gpt-6-luna"),
+        "prompt",
+    )
+
+    assert "temperature" not in responses.kwargs
+    assert responses.kwargs["model"] == "gpt-6-luna"
+    assert responses.kwargs["input"] == "prompt"
+
+
+def test_grouping_generation_enforces_json_schema_for_both_providers(monkeypatch):
+    from mining.trees.utils import build_tree as tree_builder
+
+    schema = tree_builder._grouping_output_schema()
+
+    class FakeResponses:
+        def create(self, **kwargs):
+            self.kwargs = kwargs
+            return type("Response", (), {"output_text": "{}"})()
+
+    responses = FakeResponses()
+    monkeypatch.setattr(
+        tree_builder,
+        "OpenAI",
+        lambda **kwargs: type("Client", (), {"responses": responses})(),
+    )
+    tree_builder.generate_response(
+        TreeConfig(provider="openai", model="test-model"),
+        "prompt",
+        output_schema=schema,
+    )
+
+    assert responses.kwargs["text"]["format"] == {
+        "type": "json_schema",
+        "name": "tree_node_groups",
+        "strict": True,
+        "schema": schema,
+    }
+
+    class FakeOllamaClient:
+        def chat(self, **kwargs):
+            self.kwargs = kwargs
+            return {"message": {"content": "{}"}}
+
+    ollama_client = FakeOllamaClient()
+    monkeypatch.setattr(
+        tree_builder.ollama,
+        "Client",
+        lambda: ollama_client,
+    )
+    tree_builder.generate_response(
+        TreeConfig(provider="ollama", model="test-model"),
+        "prompt",
+        output_schema=schema,
+    )
+
+    assert ollama_client.kwargs["format"] == schema
 
 
 def test_guidance_generation_falls_back_to_child_context_on_error(monkeypatch, capsys):
@@ -356,7 +548,6 @@ def test_guidance_retriever_forwards_query_and_maps_result(monkeypatch, tmp_path
     expected = (
         "Use bounds checks.",
         "CWE-125 summary",
-        "matched summary",
         "node-1",
         "best match",
     )
@@ -392,7 +583,15 @@ def test_guidance_retriever_forwards_query_and_maps_result(monkeypatch, tmp_path
             "cache_path": cache_path,
         }
     ]
-    assert result == RetrievalResult(*expected)
+    assert result == RetrievalResult(
+        *expected,
+        matches=[
+            RetrievalMatch(
+                node_id="node-1",
+                explanation="best match",
+            )
+        ],
+    )
 
 
 def test_guidance_retriever_requires_cache_path():
@@ -408,13 +607,13 @@ def test_guidance_retriever_returns_top_k_matches(monkeypatch, tmp_path):
     from retrieval import retrieve_guidance as retrieval_module
 
     matches = [
-        {"summary": "best", "node_id": "node-1", "explanation": "closest"},
-        {"summary": "second", "node_id": "node-2", "explanation": "near match"},
+        {"node_id": "node-1", "explanation": "closest"},
+        {"node_id": "node-2", "explanation": "near match"},
     ]
 
     def fake_retrieve_guidance(**kwargs):
         assert kwargs["top_k"] == 2
-        return "guidance", "summary", "best", "node-1", "closest", matches
+        return "guidance", "summary", "node-1", "closest", matches
 
     monkeypatch.setattr(retrieval_module, "retrieve_guidance", fake_retrieve_guidance)
     query = RetrievalQuery(
@@ -451,7 +650,7 @@ def test_guidance_retriever_forwards_optional_cve_id(monkeypatch, tmp_path):
 
     def fake_retrieve_guidance(**kwargs):
         calls.append(kwargs)
-        return "guidance", "summary", "matched", "node-1", "explanation"
+        return "guidance", "summary", "node-1", "explanation"
 
     monkeypatch.setattr(retrieval_module, "retrieve_guidance", fake_retrieve_guidance)
     query = RetrievalQuery(
@@ -472,20 +671,24 @@ def test_retrieval_logger_writes_structured_call_and_one_template(monkeypatch, t
 
     log_directory = tmp_path / "logs" / "retrieval"
     monkeypatch.setattr(retrieval_logger, "LOG_DIRECTORY", log_directory)
-    monkeypatch.setattr(
-        retrieval_logger,
-        "TEMPLATE_LOG_PATH",
-        log_directory / "prompt_templates.json",
-    )
-    monkeypatch.setattr(
-        retrieval_logger,
-        "CALL_LOG_PATH",
-        log_directory / "retrieval_calls.jsonl",
-    )
+    monkeypatch.setattr(retrieval_logger, "_RUN_DIRECTORIES", {})
 
-    retrieval_logger.log_prompt_template("test_template", "Template {value}")
-    retrieval_logger.log_prompt_template("test_template", "Template {value}")
+    retrieval_logger.log_prompt_template(
+        "test_template",
+        "Template {value}",
+        provider="ollama",
+        model="gpt-oss:120b-cloud",
+    )
+    retrieval_logger.log_prompt_template(
+        "test_template",
+        "Template {value}",
+        provider="ollama",
+        model="gpt-oss:120b-cloud",
+    )
     retrieval_logger.log_retrieval_call(
+        provider="ollama",
+        model="gpt-oss:120b-cloud",
+        top_k=2,
         cwe_id="CWE-125",
         cve_id="CVE-2024-1234",
         vulnerable_code="buffer[index]",
@@ -493,30 +696,37 @@ def test_retrieval_logger_writes_structured_call_and_one_template(monkeypatch, t
         input_tree={"nodes": {"node-1": {"node_id": "node-1"}}},
         guidance="Add a bounds check.",
         vulnerability_summary="An unchecked buffer read.",
-        matched_summary="Out-of-bounds read.",
         matched_node_id="node-1",
         explanation="The closest matching node is an out-of-bounds read.",
         nodes=[{"node_id": "node-1", "depth": 0, "guidance": "Add a bounds check."}],
         cache_hit=False,
     )
 
+    run_directory = retrieval_logger.get_run_directory(
+        "ollama",
+        "gpt-oss:120b-cloud",
+    )
     template_log = json.loads(
-        (log_directory / "prompt_templates.json").read_text(encoding="utf-8")
+        (run_directory / "prompt_templates.json").read_text(encoding="utf-8")
     )
     call_log = json.loads(
-        (log_directory / "retrieval_calls.jsonl").read_text(encoding="utf-8")
+        (run_directory / "retrieval_calls.jsonl").read_text(encoding="utf-8")
     )
     assert template_log == {"test_template": "Template {value}"}
     assert call_log["input"]["cwe_id"] == "CWE-125"
     assert call_log["input"]["cve_id"] == "CVE-2024-1234"
     assert call_log["input"]["vulnerable_code"] == "buffer[index]"
+    assert call_log["provider"] == "ollama"
+    assert call_log["model"] == "gpt-oss:120b-cloud"
+    assert call_log["output"]["top_k"] == 2
     assert call_log["output"]["matched_node_id"] == "node-1"
+    assert "matched_summary" not in call_log["output"]
     assert call_log["output"]["explanation"] == (
         "The closest matching node is an out-of-bounds read."
     )
 
 
-def test_retrieval_selection_prompt_uses_compact_tree_fields():
+def test_retrieval_selection_prompt_uses_compact_tree_fields(capsys):
     from retrieval.retrieve_guidance import retrieve_most_similar_summary
 
     tree = {
@@ -545,14 +755,16 @@ def test_retrieval_selection_prompt_uses_compact_tree_fields():
 
     class FakeResponses:
         def create(self, **kwargs):
+            self.kwargs = kwargs
             self.prompt = kwargs["input"][0]["content"]
 
             class Response:
-                output_text = (
-                    "MOST_SIMILAR_SUMMARY: Leaf vulnerability summary\n"
-                    "MOST_SIMILAR_NODE_ID: leaf\n"
-                    "EXPLANATION: The leaf is the closest match."
-                )
+                output_text = json.dumps({
+                    "matches": [{
+                        "node_id": "leaf",
+                        "explanation": "The leaf is the closest match.",
+                    }]
+                })
 
             return Response()
 
@@ -570,6 +782,7 @@ def test_retrieval_selection_prompt_uses_compact_tree_fields():
         "CWE-79",
         None,
     )
+    assert "COMPACT TREE NUMBER OF NODES: 2" in capsys.readouterr().out
 
     prompt_tree = json.loads(
         client.responses.prompt.split("JSON TREE:", maxsplit=1)[1].strip()
@@ -596,11 +809,140 @@ def test_retrieval_selection_prompt_uses_compact_tree_fields():
     assert "large vulnerable source" not in client.responses.prompt
     assert "large patch" not in client.responses.prompt
     assert "CVE-2024-1234" not in client.responses.prompt
+    response_format = client.responses.kwargs["text"]["format"]
+    assert response_format["type"] == "json_schema"
+    assert response_format["strict"] is True
+    assert response_format["schema"]["required"] == ["matches"]
     assert result == (
-        "Leaf vulnerability summary",
         "leaf",
         "The leaf is the closest match.",
     )
+
+
+def test_retrieval_selection_requests_top_k_structured_matches():
+    from retrieval.retrieve_guidance import retrieve_most_similar_summary
+
+    class FakeResponses:
+        def create(self, **kwargs):
+            self.kwargs = kwargs
+
+            class Response:
+                output_text = json.dumps({
+                    "matches": [
+                        {
+                            "node_id": "node-1",
+                            "explanation": "Best match.",
+                        },
+                        {
+                            "node_id": "node-2",
+                            "explanation": "Second-best match.",
+                        },
+                    ]
+                })
+
+            return Response()
+
+    class FakeClient:
+        def __init__(self):
+            self.responses = FakeResponses()
+
+    client = FakeClient()
+    result = retrieve_most_similar_summary(
+        client,
+        "openai",
+        "test-model",
+        {"nodes": {}},
+        "Query summary",
+        "CWE-79",
+        None,
+        top_k=2,
+    )
+
+    assert client.responses.kwargs["text"]["format"]["schema"]["properties"][
+        "matches"
+    ]["items"]["required"] == ["node_id", "explanation"]
+    assert result == (
+        "node-1",
+        "Best match.",
+        [
+            {
+                "node_id": "node-1",
+                "explanation": "Best match.",
+            },
+            {
+                "node_id": "node-2",
+                "explanation": "Second-best match.",
+            },
+        ],
+    )
+
+
+def test_retrieval_selection_accepts_ollama_json_code_fences():
+    from retrieval.retrieve_guidance import retrieve_most_similar_summary
+
+    class FakeClient:
+        def generate(self, **kwargs):
+            self.kwargs = kwargs
+            response_json = json.dumps({
+                "matches": [{
+                    "node_id": "leaf-1",
+                    "explanation": "The leaf matches the vulnerability.",
+                }]
+            })
+            return type(
+                "Response",
+                (),
+                {"response": f"```json\n{response_json}\n```"},
+            )()
+
+    client = FakeClient()
+    result = retrieve_most_similar_summary(
+        client,
+        "ollama",
+        "glm-5.3-flash:cloud",
+        {"nodes": {"leaf-1": {"node_id": "leaf-1"}}},
+        "Query summary",
+        "CWE-119",
+        None,
+    )
+
+    assert client.kwargs["format"]["properties"]["matches"]["items"]["required"] == [
+        "node_id",
+        "explanation",
+    ]
+    assert result == ("leaf-1", "The leaf matches the vulnerability.")
+
+
+def test_retrieval_selection_reports_empty_structured_response():
+    from retrieval.retrieve_guidance import retrieve_most_similar_summary
+
+    class FakeResponses:
+        def create(self, **kwargs):
+            return type(
+                "Response",
+                (),
+                {
+                    "output_text": "",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                },
+            )()
+
+    client = type("Client", (), {"responses": FakeResponses()})()
+
+    with pytest.raises(
+        ValueError,
+        match=r"returned empty structured output.*status='incomplete'",
+    ):
+        retrieve_most_similar_summary(
+            client,
+            "openai",
+            "test-model",
+            {"nodes": {}},
+            "Query summary",
+            "CWE-79",
+            None,
+        )
 
 
 def test_evaluation_adapters_return_existing_metrics():
